@@ -22,6 +22,11 @@ class FakeCursor:
     def __exit__(self, exc_type, exc, traceback):
         return False
 
+    def fetchone(self):
+        return (
+            "ready" if POSTGRES_RECENT_QUERY_SUMMARY_DDL[-1] in self.executed else "incomplete",
+        )
+
     def execute(self, statement):
         self.executed.append(statement)
 
@@ -61,7 +66,7 @@ def test_recent_history_postgres_readiness_initializes_schema_without_secret_ech
     assert payload["summary_kind"] == SUMMARY_KIND
     assert payload["status"] == "ready"
     assert payload["schema_initialized"] is True
-    assert len(connections[0].cursor_obj.executed) == len(POSTGRES_RECENT_QUERY_SUMMARY_DDL)
+    assert connections[0].cursor_obj.executed[3:-1] == list(POSTGRES_RECENT_QUERY_SUMMARY_DDL)
     assert "secret" not in serialized
     assert "private-host" not in serialized
     assert "secret" not in text

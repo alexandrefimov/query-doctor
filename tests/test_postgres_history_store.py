@@ -93,6 +93,8 @@ class FakeCursor:
         return self.rows
 
     def fetchone(self):
+        if self.executed[-1].lstrip().startswith("WITH required("):
+            return ("ready",)
         return self.rows[0] if self.rows else None
 
 
@@ -143,13 +145,13 @@ def test_postgres_history_store_initializes_and_upserts_raw_free_rows():
 
     ddl_cursor = connections[0].cursor_obj
     upsert_cursor = connections[1].cursor_obj
-    assert len(ddl_cursor.executed) == len(POSTGRES_RECENT_QUERY_SUMMARY_DDL)
-    assert "jsonb" in "\n".join(ddl_cursor.executed)
+    assert len(ddl_cursor.executed) == 1
+    assert "jsonb" in "\n".join(POSTGRES_RECENT_QUERY_SUMMARY_DDL)
     assert any(
         "recent_query_summary_latest_idx" in statement
         and "COALESCE(end_time, start_time, recorded_at_iso)" in statement
         and "query_id" in statement
-        for statement in ddl_cursor.executed
+        for statement in POSTGRES_RECENT_QUERY_SUMMARY_DDL
     )
     assert "recent_query_summary.profile_status" in POSTGRES_RECENT_QUERY_SUMMARY_UPSERT
     assert upsert_cursor.executemany_calls[0][0] == POSTGRES_RECENT_QUERY_SUMMARY_UPSERT
@@ -176,7 +178,7 @@ def test_postgres_history_store_initializes_once_per_store():
     store.initialize()
 
     assert len(connections) == 1
-    assert len(connections[0].cursor_obj.executed) == len(POSTGRES_RECENT_QUERY_SUMMARY_DDL)
+    assert len(connections[0].cursor_obj.executed) == 1
 
 
 def test_postgres_history_store_enqueues_profile_jobs_raw_free():
@@ -217,7 +219,7 @@ def test_postgres_history_store_enqueues_profile_jobs_raw_free():
 
     ddl_cursor = connections[0].cursor_obj
     insert_cursor = connections[1].cursor_obj
-    ddl_text = "\n".join(ddl_cursor.executed)
+    ddl_text = "\n".join(POSTGRES_RECENT_QUERY_SUMMARY_DDL)
     assert "recent_profile_job" in ddl_text
     assert "recent_analysis_cache" in ddl_text
     assert "recent_profile_artifact" in ddl_text
@@ -985,16 +987,14 @@ def test_postgres_history_store_loads_materialized_payloads_and_count_together(
     assert retained_count == expected
     assert len(connections) == 1
     statements = connections[0].cursor_obj.executed
-    assert statements[: len(POSTGRES_RECENT_QUERY_SUMMARY_DDL)] == list(
-        POSTGRES_RECENT_QUERY_SUMMARY_DDL
-    )
+    assert "pg_catalog.pg_index" in statements[0]
     tail = [
         POSTGRES_RECENT_MATERIALIZED_PAYLOADS_SELECT,
         POSTGRES_RECENT_QUERY_SUMMARY_ROW_ESTIMATE,
     ]
     if counted:
         tail.append("SELECT COUNT(*) FROM recent_query_summary")
-    assert statements[-len(tail) :] == tail
+    assert statements[1:] == tail
 
 
 def test_postgres_online_history_reads_do_not_prepare_schema():
@@ -1055,7 +1055,7 @@ def test_postgres_history_store_prunes_history_with_terminal_job_guard():
 
     def connect(dsn):
         assert dsn == "postgresql://query-doctor-history"
-        connection = FakeConnection(rowcount=[2, 3, 4, 5] if len(connections) == 1 else 0)
+        connection = FakeConnection(rowcount=[3, 2, 4, 5] if len(connections) == 1 else 0)
         connections.append(connection)
         return connection
 
@@ -1083,13 +1083,13 @@ def test_postgres_history_store_prunes_history_with_terminal_job_guard():
     prune_cursor = connections[1].cursor_obj
     statements = [statement for statement, _params in prune_cursor.execute_calls]
     assert statements == [
-        POSTGRES_RECENT_QUERY_SUMMARY_PRUNE,
         POSTGRES_RECENT_PROFILE_JOB_PRUNE,
+        POSTGRES_RECENT_QUERY_SUMMARY_PRUNE,
         POSTGRES_RECENT_ANALYSIS_CACHE_PRUNE,
         POSTGRES_RECENT_PROFILE_ARTIFACT_PRUNE,
     ]
-    assert prune_cursor.execute_calls[0][1] == {"cutoff_iso": "2026-07-02T00:00:00+00:00"}
-    assert prune_cursor.execute_calls[1][1] == {
+    assert prune_cursor.execute_calls[1][1] == {"cutoff_iso": "2026-07-02T00:00:00+00:00"}
+    assert prune_cursor.execute_calls[0][1] == {
         "cutoff_iso": "2026-07-02T01:00:00+00:00",
         "completed_status": PROFILE_JOB_STATUS_COMPLETED,
         "failed_status": PROFILE_JOB_STATUS_FAILED,
@@ -1321,3 +1321,60 @@ def test_postgres_case_reference_backfill_is_bounded_and_ddl_free():
     assert len(updates) == 1
     assert updates[0]["case_ref"].startswith("case-")
     assert not any("CREATE" in sql or "ALTER" in sql for sql in connection.cursor_obj.executed)
+
+
+@pytest.mark.parametrize(
+    "state, failures, attempts",
+    [("40P01", 1, 2), ("40P01", 3, 3), ("08006", 1, 1)],
+)
+def test_retry_replays_profile_transition_only_on_deadlock(monkeypatch, state, failures, attempts):
+    class DriverError(Exception):
+        sqlstate = state
+
+    closed = []
+    delays = []
+    monkeypatch.setattr("query_doctor.recent.postgres_history_store.time.sleep", delays.append)
+
+    class Cursor(FakeCursor):
+        def execute(self, statement, params=None):
+            super().execute(statement, params)
+            if statement == POSTGRES_RECENT_QUERY_SUMMARY_PROFILE_STATUS_UPDATE:
+                if len(closed) < failures:
+                    raise DriverError("private diagnostic")
+
+    class Connection(FakeConnection):
+        def __init__(self):
+            self.cursor_obj = Cursor(rowcount=1)
+
+        def __exit__(self, exc_type, exc, traceback):
+            closed.append((self.cursor_obj.executed, exc_type))
+
+    store = PostgresRecentHistoryStore("local", connect=lambda _: Connection())
+    store.initialize()
+    closed.clear()
+
+    def complete():
+        return store.complete_profile_job(
+            engine="impala",
+            source_kind="cm",
+            source_key="cm:cluster:impala",
+            query_id="query-1",
+            lease_owner="worker-A",
+            completed_at_iso="2026-07-03T10:14:00+00:00",
+        )
+
+    if failures >= attempts:
+        with pytest.raises(RecentHistoryStoreError) as error:
+            complete()
+        assert "private diagnostic" not in str(error.value)
+    else:
+        assert complete()
+
+    assert len(closed) == attempts
+    assert delays == [0.05, 0.1][: attempts - 1]
+    for index, (statements, error_type) in enumerate(closed):
+        assert statements == [
+            POSTGRES_RECENT_PROFILE_JOB_COMPLETE,
+            POSTGRES_RECENT_QUERY_SUMMARY_PROFILE_STATUS_UPDATE,
+        ]
+        assert error_type is (DriverError if index < failures else None)

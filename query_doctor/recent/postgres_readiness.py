@@ -75,7 +75,7 @@ def recent_history_postgres_readiness(
 
     try:
         store = PostgresRecentHistoryStore.from_env(safe_dsn_env, env=dict(env), connect=connect)
-        store.initialize()
+        store.initialize(migrate=True)
     except RecentHistoryStoreError as exc:
         code = recent_history_store_error_code(exc)
         checks.append(

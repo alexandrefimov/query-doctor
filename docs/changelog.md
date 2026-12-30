@@ -24,6 +24,11 @@ release notes remain in [release-notes-0.10.0.md](release-notes-0.10.0.md),
 
 ## Unreleased
 
+- Recent history workers skip PostgreSQL DDL on prepared schemas. Run the
+  Postgres readiness command before starting jobs on a partial schema.
+  Profile jobs and retention use a consistent table order and retry deadlock
+  victims up to twice.
+
 - Direct Impala profile workers retain a verified full normalized statement
   fingerprint when the daemon listing exposed only a prefix. Completion is
   lease-fenced, later discovery preserves the profile identity, and raw SQL is

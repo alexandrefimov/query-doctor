@@ -68,6 +68,25 @@ runtime environment to check that the DSN env is configured and the schema can
 initialize. The readiness output is raw-free: it reports only status, check
 ids, issue codes, and aggregate booleans, not the DSN value, hostnames,
 credentials, local paths, Query IDs, or raw payloads.
+
+Before upgrading an existing schema, run the Postgres readiness command with
+schema-owner privileges while writers are idle. It can add missing columns and
+indexes. A failed validation rolls the transaction back. Investigate invalid or
+conflicting indexes before retrying. The check covers the expected index names,
+ownership, validity and additive columns. It does not compare index definitions.
+
+On a prepared database, each new store checks the catalog once and skips DDL.
+Empty databases still initialize automatically. A transaction-scoped advisory
+lock serializes initializers, which recheck the catalog under READ COMMITTED.
+On a partial schema, ordinary jobs fail with
+`postgres_recent_history_migration_required` and leave upgrades to the
+readiness command. Read paths with schema preparation disabled stay unchanged.
+
+Profile transitions and retention take profile jobs before summaries. For
+deadlock victims (SQLSTATE `40P01`), summary upserts, profile job writes and
+retention retry the complete transaction up to twice using fresh connections.
+Connection failures and ambiguous commit results are never retried.
+
 Run `query-doctor-recent-history-operator-readiness` over retained raw-free
 Postgres readiness and profile-worker summary JSON files, plus the optional
 collector, retention, and profile-remediation summaries, before an operator

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Iterable
+import time
+from typing import Any, Callable, Iterable, TypeVar
 
 from query_doctor.recent.case_identity import history_case_ref, valid_history_case_ref
 from query_doctor.recent.history_store import (
@@ -64,6 +65,66 @@ from query_doctor.recent.profile_budget import (
 ConnectFactory = Callable[[str], Any]
 
 
+_T = TypeVar("_T")
+
+
+# Check the objects installed by the DDL below without taking SHARE locks.
+# Resolve indexes against their owning table, not just an index name on search_path.
+_HISTORY_SCHEMA_STATE = """
+WITH required(table_name, index_name) AS (VALUES
+    ('recent_query_summary', 'recent_query_summary_case_ref_pending_idx'),
+    ('recent_query_summary', 'recent_query_summary_case_ref_idx'),
+    ('recent_query_summary', 'recent_query_summary_time_idx'),
+    ('recent_query_summary', 'recent_query_summary_suspicion_idx'),
+    ('recent_query_summary', 'recent_query_summary_status_idx'),
+    ('recent_query_summary', 'recent_query_summary_recorded_idx'),
+    ('recent_query_summary', 'recent_query_summary_latest_idx'),
+    ('recent_profile_job', 'recent_profile_job_status_priority_idx'),
+    ('recent_profile_job', 'recent_profile_job_source_status_idx'),
+    ('recent_profile_job', 'recent_profile_job_status_updated_idx'),
+    ('recent_analysis_cache', 'recent_analysis_cache_recorded_idx'),
+    ('recent_profile_artifact', 'recent_profile_artifact_recorded_idx'),
+    ('recent_profile_artifact', 'recent_profile_artifact_storage_idx')
+)
+SELECT CASE
+    WHEN count(t.oid) = 0 THEN 'empty'
+    WHEN bool_and(coalesce(i.indisvalid AND i.indisready, false))
+        AND (SELECT count(*) FROM pg_catalog.pg_attribute
+             WHERE attrelid = to_regclass('recent_query_summary') AND NOT attisdropped
+               AND attname IN ('history_case_ref', 'error_class', 'statement_fingerprint')) = 3
+        THEN 'ready'
+    ELSE 'incomplete'
+END
+FROM required r
+LEFT JOIN pg_catalog.pg_class t ON t.oid = to_regclass(r.table_name)
+LEFT JOIN pg_catalog.pg_class idx ON idx.relnamespace = t.relnamespace
+    AND idx.relname = r.index_name
+LEFT JOIN pg_catalog.pg_index i ON i.indrelid = t.oid AND i.indexrelid = idx.oid
+"""
+_SCHEMA_LOCK = "SELECT pg_advisory_xact_lock(hashtext('query_doctor.recent_history.schema'))"
+
+
+def _prepare_schema(cursor: Any, *, migrate: bool = False) -> None:
+    def ready() -> bool:
+        cursor.execute(_HISTORY_SCHEMA_STATE)
+        state = cursor.fetchone()[0]
+        if state == "incomplete" and not migrate:
+            raise RecentHistoryStoreError("postgres_recent_history_migration_required")
+        return state == "ready"
+
+    if ready():
+        return
+    # Another initializer may commit while we wait (READ COMMITTED).
+    cursor.execute(_SCHEMA_LOCK)
+    if ready():
+        return
+    for statement in POSTGRES_RECENT_QUERY_SUMMARY_DDL:
+        cursor.execute(statement)
+    cursor.execute(_HISTORY_SCHEMA_STATE)
+    if cursor.fetchone()[0] != "ready":
+        raise RecentHistoryStoreError("postgres_recent_history_migration_required")
+
+
 class PostgresRecentHistoryStore:
     def __init__(self, dsn: str, *, connect: ConnectFactory | None = None):
         normalized = dsn.strip()
@@ -86,14 +147,15 @@ class PostgresRecentHistoryStore:
             raise RecentHistoryStoreError("postgres_recent_history_dsn_missing")
         return cls(dsn, connect=connect)
 
-    def initialize(self) -> None:
+    def initialize(self, *, migrate: bool = False) -> None:
         if self._initialized:
             return
         try:
             with self._connect() as connection:
                 with connection.cursor() as cursor:
-                    for statement in POSTGRES_RECENT_QUERY_SUMMARY_DDL:
-                        cursor.execute(statement)
+                    _prepare_schema(cursor, migrate=migrate)
+        except RecentHistoryStoreError:
+            raise
         except Exception as exc:  # noqa: BLE001 - driver errors must stay path-free upstream.
             raise RecentHistoryStoreError("postgres_recent_history_initialize_failed") from exc
         self._initialized = True
@@ -103,12 +165,11 @@ class PostgresRecentHistoryStore:
         if not rows:
             return 0
         self.initialize()
-        try:
-            with self._connect() as connection:
-                with connection.cursor() as cursor:
-                    cursor.executemany(POSTGRES_RECENT_QUERY_SUMMARY_UPSERT, rows)
-        except Exception as exc:  # noqa: BLE001 - driver errors must stay path-free upstream.
-            raise RecentHistoryStoreError("postgres_recent_history_upsert_failed") from exc
+
+        def write(cursor: Any) -> None:
+            cursor.executemany(POSTGRES_RECENT_QUERY_SUMMARY_UPSERT, rows)
+
+        self._write(write, "postgres_recent_history_upsert_failed")
         return len(rows)
 
     def enqueue_profile_jobs(self, records: Iterable[RecentProfileJobRecord]) -> int:
@@ -116,22 +177,21 @@ class PostgresRecentHistoryStore:
         if not rows:
             return 0
         self.initialize()
-        try:
-            with self._connect() as connection:
-                with connection.cursor() as cursor:
-                    cursor.executemany(POSTGRES_RECENT_PROFILE_JOB_INSERT, rows)
-                    cursor.executemany(
-                        POSTGRES_RECENT_QUERY_SUMMARY_PROFILE_STATUS_UPDATE,
-                        [
-                            profile_status_update_params(
-                                row,
-                                profile_status=PROFILE_STATUS_PENDING,
-                            )
-                            for row in rows
-                        ],
+
+        def write(cursor: Any) -> None:
+            cursor.executemany(POSTGRES_RECENT_PROFILE_JOB_INSERT, rows)
+            cursor.executemany(
+                POSTGRES_RECENT_QUERY_SUMMARY_PROFILE_STATUS_UPDATE,
+                [
+                    profile_status_update_params(
+                        row,
+                        profile_status=PROFILE_STATUS_PENDING,
                     )
-        except Exception as exc:  # noqa: BLE001 - driver errors must stay path-free upstream.
-            raise RecentHistoryStoreError("postgres_recent_profile_job_enqueue_failed") from exc
+                    for row in rows
+                ],
+            )
+
+        self._write(write, "postgres_recent_profile_job_enqueue_failed")
         return len(rows)
 
     def claim_profile_jobs(
@@ -167,27 +227,25 @@ class PostgresRecentHistoryStore:
             "source_key_filter": source_key_filter,
         }
         self.initialize()
-        try:
-            with self._connect() as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute(POSTGRES_RECENT_PROFILE_JOB_CLAIM, params)
-                    rows = cursor.fetchall()
-                    if rows:
-                        records_for_status = [
-                            profile_job_record_from_storage_values(row) for row in rows
-                        ]
-                        cursor.executemany(
-                            POSTGRES_RECENT_QUERY_SUMMARY_PROFILE_STATUS_UPDATE,
-                            [
-                                profile_status_update_params(
-                                    profile_job_to_postgres_row(record),
-                                    profile_status=PROFILE_STATUS_PROCESSING,
-                                )
-                                for record in records_for_status
-                            ],
+
+        def write(cursor: Any) -> list[Any]:
+            cursor.execute(POSTGRES_RECENT_PROFILE_JOB_CLAIM, params)
+            rows = cursor.fetchall()
+            if rows:
+                records_for_status = [profile_job_record_from_storage_values(row) for row in rows]
+                cursor.executemany(
+                    POSTGRES_RECENT_QUERY_SUMMARY_PROFILE_STATUS_UPDATE,
+                    [
+                        profile_status_update_params(
+                            profile_job_to_postgres_row(record),
+                            profile_status=PROFILE_STATUS_PROCESSING,
                         )
-        except Exception as exc:  # noqa: BLE001 - driver errors must stay path-free upstream.
-            raise RecentHistoryStoreError("postgres_recent_profile_job_claim_failed") from exc
+                        for record in records_for_status
+                    ],
+                )
+            return rows
+
+        rows = self._write(write, "postgres_recent_profile_job_claim_failed")
         records = [profile_job_record_from_storage_values(row) for row in rows]
         return sorted(
             records,
@@ -330,27 +388,27 @@ class PostgresRecentHistoryStore:
         }
         if prepare_schema:
             self.initialize()
-        try:
-            with self._connect() as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute(POSTGRES_RECENT_PROFILE_JOB_REQUEUE_COUNT, params)
-                    count_row = cursor.fetchone()
-                    matched = int(count_row[0]) if count_row else 0
-                    if limit <= 0:
-                        rows = []
-                    elif dry_run:
-                        cursor.execute(POSTGRES_RECENT_PROFILE_JOB_REQUEUE_SELECT, params)
-                        rows = cursor.fetchall()
-                    else:
-                        cursor.execute(POSTGRES_RECENT_PROFILE_JOB_REQUEUE_UPDATE, params)
-                        rows = cursor.fetchall()
-                        if rows:
-                            cursor.executemany(
-                                POSTGRES_RECENT_QUERY_SUMMARY_PROFILE_STATUS_REQUEUE,
-                                [requeue_profile_status_update_params(row) for row in rows],
-                            )
-        except Exception as exc:  # noqa: BLE001 - driver errors must stay path-free upstream.
-            raise RecentHistoryStoreError("postgres_recent_profile_job_requeue_failed") from exc
+
+        def write(cursor: Any) -> tuple[int, list[Any]]:
+            cursor.execute(POSTGRES_RECENT_PROFILE_JOB_REQUEUE_COUNT, params)
+            count_row = cursor.fetchone()
+            matched = int(count_row[0]) if count_row else 0
+            if limit <= 0:
+                rows = []
+            elif dry_run:
+                cursor.execute(POSTGRES_RECENT_PROFILE_JOB_REQUEUE_SELECT, params)
+                rows = cursor.fetchall()
+            else:
+                cursor.execute(POSTGRES_RECENT_PROFILE_JOB_REQUEUE_UPDATE, params)
+                rows = cursor.fetchall()
+                if rows:
+                    cursor.executemany(
+                        POSTGRES_RECENT_QUERY_SUMMARY_PROFILE_STATUS_REQUEUE,
+                        [requeue_profile_status_update_params(row) for row in rows],
+                    )
+            return matched, rows
+
+        matched, rows = self._write(write, "postgres_recent_profile_job_requeue_failed")
         return RecentProfileJobRequeueResult(
             matched_failed_jobs=matched,
             selected_failed_jobs=len(rows),
@@ -390,13 +448,13 @@ class PostgresRecentHistoryStore:
             "source_key_filter": source_key_filter,
         }
         self.initialize()
-        try:
-            with self._connect() as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute(POSTGRES_RECENT_PROFILE_JOB_AGE_OUT, params)
-                    row = cursor.fetchone()
-        except Exception as exc:  # noqa: BLE001 - driver errors must stay path-free upstream.
-            raise RecentHistoryStoreError("postgres_recent_profile_job_age_out_failed") from exc
+
+        def write(cursor: Any) -> Any:
+            cursor.execute(POSTGRES_RECENT_PROFILE_JOB_AGE_OUT, params)
+            row = cursor.fetchone()
+            return row
+
+        row = self._write(write, "postgres_recent_profile_job_age_out_failed")
         return int(row[0] or 0) if row else 0
 
     def summarize_profile_backlog_health(
@@ -596,46 +654,45 @@ class PostgresRecentHistoryStore:
         ):
             return RecentHistoryRetentionResult()
         self.initialize()
-        try:
-            with self._connect() as connection:
-                with connection.cursor() as cursor:
-                    summaries_deleted = execute_prune(
-                        cursor,
-                        POSTGRES_RECENT_QUERY_SUMMARY_PRUNE,
-                        {"cutoff_iso": safe_policy.summary_cutoff_iso},
-                        enabled=bool(safe_policy.summary_cutoff_iso),
-                    )
-                    profile_jobs_deleted = execute_prune(
-                        cursor,
-                        POSTGRES_RECENT_PROFILE_JOB_PRUNE,
-                        {
-                            "cutoff_iso": safe_policy.profile_job_cutoff_iso,
-                            "completed_status": PROFILE_JOB_STATUS_COMPLETED,
-                            "failed_status": PROFILE_JOB_STATUS_FAILED,
-                            "aged_out_status": PROFILE_JOB_STATUS_AGED_OUT,
-                        },
-                        enabled=bool(safe_policy.profile_job_cutoff_iso),
-                    )
-                    analysis_cache_deleted = execute_prune(
-                        cursor,
-                        POSTGRES_RECENT_ANALYSIS_CACHE_PRUNE,
-                        {"cutoff_iso": safe_policy.analysis_cache_cutoff_iso},
-                        enabled=bool(safe_policy.analysis_cache_cutoff_iso),
-                    )
-                    profile_artifacts_deleted = execute_prune(
-                        cursor,
-                        POSTGRES_RECENT_PROFILE_ARTIFACT_PRUNE,
-                        {"cutoff_iso": safe_policy.profile_artifact_cutoff_iso},
-                        enabled=bool(safe_policy.profile_artifact_cutoff_iso),
-                    )
-        except Exception as exc:  # noqa: BLE001 - driver errors must stay path-free upstream.
-            raise RecentHistoryStoreError("postgres_recent_history_prune_failed") from exc
-        return RecentHistoryRetentionResult(
-            summaries_deleted=summaries_deleted,
-            profile_jobs_deleted=profile_jobs_deleted,
-            analysis_cache_deleted=analysis_cache_deleted,
-            profile_artifacts_deleted=profile_artifacts_deleted,
-        )
+
+        def write(cursor: Any) -> RecentHistoryRetentionResult:
+            profile_jobs_deleted = execute_prune(
+                cursor,
+                POSTGRES_RECENT_PROFILE_JOB_PRUNE,
+                {
+                    "cutoff_iso": safe_policy.profile_job_cutoff_iso,
+                    "completed_status": PROFILE_JOB_STATUS_COMPLETED,
+                    "failed_status": PROFILE_JOB_STATUS_FAILED,
+                    "aged_out_status": PROFILE_JOB_STATUS_AGED_OUT,
+                },
+                enabled=bool(safe_policy.profile_job_cutoff_iso),
+            )
+            summaries_deleted = execute_prune(
+                cursor,
+                POSTGRES_RECENT_QUERY_SUMMARY_PRUNE,
+                {"cutoff_iso": safe_policy.summary_cutoff_iso},
+                enabled=bool(safe_policy.summary_cutoff_iso),
+            )
+            analysis_cache_deleted = execute_prune(
+                cursor,
+                POSTGRES_RECENT_ANALYSIS_CACHE_PRUNE,
+                {"cutoff_iso": safe_policy.analysis_cache_cutoff_iso},
+                enabled=bool(safe_policy.analysis_cache_cutoff_iso),
+            )
+            profile_artifacts_deleted = execute_prune(
+                cursor,
+                POSTGRES_RECENT_PROFILE_ARTIFACT_PRUNE,
+                {"cutoff_iso": safe_policy.profile_artifact_cutoff_iso},
+                enabled=bool(safe_policy.profile_artifact_cutoff_iso),
+            )
+            return RecentHistoryRetentionResult(
+                summaries_deleted=summaries_deleted,
+                profile_jobs_deleted=profile_jobs_deleted,
+                analysis_cache_deleted=analysis_cache_deleted,
+                profile_artifacts_deleted=profile_artifacts_deleted,
+            )
+
+        return self._write(write, "postgres_recent_history_prune_failed")
 
     def count_summaries(self) -> int:
         self.initialize()
@@ -726,8 +783,7 @@ class PostgresRecentHistoryStore:
             with self._connect() as connection:
                 with connection.cursor() as cursor:
                     if prepare_schema and not self._initialized:
-                        for statement in POSTGRES_RECENT_QUERY_SUMMARY_DDL:
-                            cursor.execute(statement)
+                        _prepare_schema(cursor)
                     cursor.execute(
                         postgres_materialized_payloads_select(details_ready_only),
                         params,
@@ -849,21 +905,33 @@ class PostgresRecentHistoryStore:
         profile_status: str | None = None,
     ) -> bool:
         self.initialize()
-        try:
-            with self._connect() as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute(statement, params)
-                    updated = getattr(cursor, "rowcount", 0) == 1
-                    if updated and params.get("statement_fingerprint") is not None:
-                        cursor.execute(POSTGRES_RECENT_QUERY_SUMMARY_STATEMENT_UPDATE, params)
-                    if updated and profile_status is not None:
-                        cursor.execute(
-                            POSTGRES_RECENT_QUERY_SUMMARY_PROFILE_STATUS_UPDATE,
-                            profile_status_update_params(params, profile_status=profile_status),
-                        )
-                    return updated
-        except Exception as exc:  # noqa: BLE001 - driver errors must stay path-free upstream.
-            raise RecentHistoryStoreError(failure_code) from exc
+
+        def write(cursor: Any) -> bool:
+            cursor.execute(statement, params)
+            updated = getattr(cursor, "rowcount", 0) == 1
+            if updated and params.get("statement_fingerprint") is not None:
+                cursor.execute(POSTGRES_RECENT_QUERY_SUMMARY_STATEMENT_UPDATE, params)
+            if updated and profile_status is not None:
+                cursor.execute(
+                    POSTGRES_RECENT_QUERY_SUMMARY_PROFILE_STATUS_UPDATE,
+                    profile_status_update_params(params, profile_status=profile_status),
+                )
+            return updated
+
+        return self._write(write, failure_code)
+
+    def _write(self, operation: Callable[[Any], _T], failure_code: str) -> _T:
+        """Replay a whole aborted transaction only after its connection has closed."""
+        for delay in (0.05, 0.1, None):
+            try:
+                with self._connect() as connection:
+                    with connection.cursor() as cursor:
+                        return operation(cursor)
+            except Exception as exc:
+                if getattr(exc, "sqlstate", None) != "40P01" or delay is None:
+                    raise RecentHistoryStoreError(failure_code) from exc
+                time.sleep(delay)
+        raise AssertionError("unreachable")
 
     def _connect(self) -> Any:
         if self._connect_factory is not None:

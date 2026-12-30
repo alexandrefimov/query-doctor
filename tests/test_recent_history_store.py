@@ -1087,6 +1087,11 @@ def any_history_store(request, tmp_path):
     if request.param == "sqlite":
         yield SqliteRecentHistoryStore(tmp_path / "recent-history.sqlite")
         return
+    yield PostgresRecentHistoryStore(request.getfixturevalue("history_postgres_dsn"))
+
+
+@pytest.fixture
+def history_postgres_dsn():
     dsn = os.environ.get("QUERY_DOCTOR_TEST_POSTGRES_DSN")
     if not dsn:
         pytest.skip("QUERY_DOCTOR_TEST_POSTGRES_DSN is not set; live Postgres tests are skipped")
@@ -1095,8 +1100,8 @@ def any_history_store(request, tmp_path):
     with psycopg.connect(dsn, autocommit=True) as connection:
         connection.execute(f"CREATE SCHEMA {schema}")
     try:
-        yield PostgresRecentHistoryStore(
-            psycopg.conninfo.make_conninfo(dsn, options=f"-c search_path={schema}")
+        yield psycopg.conninfo.make_conninfo(
+            dsn, options=f"-c search_path={schema} -c lock_timeout=3000"
         )
     finally:
         with psycopg.connect(dsn, autocommit=True) as connection:
@@ -1599,3 +1604,61 @@ def test_owner_case_index_preparation_changes_only_the_requested_storage(tmp_pat
         ]
     assert columns == ["engine", "source_kind", "source_key", "query_id", "history_case_ref"]
     assert tables == ["recent_query_summary"]
+
+
+def test_ready_store_does_not_wait_for_profile_writes(history_postgres_dsn):
+    def store():
+        return PostgresRecentHistoryStore(history_postgres_dsn)
+
+    store().initialize()
+    with PostgresRecentHistoryStore(history_postgres_dsn)._connect() as worker:
+        worker.execute("LOCK TABLE recent_profile_job IN ROW EXCLUSIVE MODE")
+        store().initialize()
+        store().load_materialized_payloads_with_count(limit=1)
+        worker.execute("LOCK TABLE recent_query_summary IN ROW EXCLUSIVE MODE NOWAIT")
+
+
+def test_partial_schema_requires_explicit_upgrade(history_postgres_dsn):
+    store = PostgresRecentHistoryStore(history_postgres_dsn)
+    store.initialize()
+    with PostgresRecentHistoryStore(history_postgres_dsn)._connect() as conn:
+        conn.execute("DROP INDEX recent_profile_job_status_priority_idx")
+    fresh = PostgresRecentHistoryStore(history_postgres_dsn)
+    with pytest.raises(RecentHistoryStoreError, match="migration_required"):
+        fresh.initialize()
+    fresh.initialize(migrate=True)
+    PostgresRecentHistoryStore(history_postgres_dsn).initialize()
+
+
+def test_concurrent_bootstrap(history_postgres_dsn):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    start = Barrier(4, timeout=5)
+
+    def initialize(_):
+        start.wait()
+        PostgresRecentHistoryStore(history_postgres_dsn).initialize()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(initialize, range(4)))
+
+
+def test_deadlock_retry_rolls_back_first_attempt(history_postgres_dsn):
+    store = PostgresRecentHistoryStore(history_postgres_dsn)
+    with PostgresRecentHistoryStore(history_postgres_dsn)._connect() as conn:
+        conn.execute("CREATE TABLE attempts (id integer PRIMARY KEY)")
+
+    attempts = []
+
+    def transaction(cursor):
+        cursor.execute("INSERT INTO attempts VALUES (1)")
+        attempts.append(cursor.connection.info.backend_pid)
+        if len(attempts) == 1:
+            cursor.execute("DO $$ BEGIN RAISE SQLSTATE '40P01'; END $$")
+        return cursor.rowcount
+
+    store._write(transaction, "write_failed")
+    assert len(set(attempts)) == 2
+    with PostgresRecentHistoryStore(history_postgres_dsn)._connect() as conn:
+        assert conn.execute("SELECT id FROM attempts").fetchall() == [(1,)]
